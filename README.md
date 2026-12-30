@@ -1,5 +1,7 @@
 # qea_python
 
+[![tests](https://github.com/LC-Linkous/qea_python/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/LC-Linkous/qea_python/actions/workflows/tests.yml) [![python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
+
 Gate-based quantum-inspired optimizer written in Python, using only NumPy for the quantum mechanics (no Qiskit or other quantum libraries). 
 
 This repo is built on the state-machine template of [pso_basic](https://github.com/LC-Linkous/pso_python/tree/pso_basic) so it drops into the same optimizer-suite ecosystem, sharing the same driver structure, objective-function format, and import/export interface.
@@ -26,6 +28,7 @@ This is a **gate-based** quantum-inspired algorithm (the QEA lineage). It is a d
     * [Basic QEA Example](#basic-qea-example)
     * [Detailed Messages](#detailed-messages)
     * [Realtime Graph](#realtime-graph)
+* [Testing](#testing)
 * [References](#references)
 * [Related Publications and Repositories](#related-publications-and-repositories)
 * [Licensing](#licensing)
@@ -255,9 +258,15 @@ Importing data from a .pkl file and importing it into the optimizer:
 Users must create their own constraint function for their problems, if there are constraints beyond the problem bounds. This is then passed into the constructor. If the default constraint function is used, it always returns true (which means there are no constraints).
 
 ### Boundary Types
-This optimizer has 4 different types of bounds: Random (registers that decode out of bounds are re-measured/respawned), Reflection, Absorb, and Invisible (out-of-bound registers are no longer evaluated). Because a gate-based register has no velocity, the Reflection and Absorb handlers restore the last valid location rather than inverting or zeroing a velocity component (which is what the classical PSO versions do).
+This optimizer has 4 different types of bounds: Random, Reflection, Absorb, and Invisible. A gate-based register has no velocity, so Reflection and Absorb act on the decoded location only.
 
-Some updates have not incorporated appropriate handling for all boundary conditions. The most consistent boundary type at the moment is Random. If constraints are violated, but bounds are not, currently random bound rules are used to deal with this problem.
+The boundary types behave as follows:
+* Random (1): a register that leaves the search space respawns at a random location inside it.
+* Reflection (2): each input that crossed a bound is folded back into the search space by the amount it overshot. This optimizer has no velocity to reverse.
+* Absorb (3): the register stops where the path from its previous location meets the bound. This optimizer has no velocity to absorb.
+* Invisible (4): a register that leaves the search space is no longer evaluated and does not return. If every register has left, the run ends early with a warning.
+
+If constraints are violated, but bounds are not, random bound rules are used: the register respawns at a random location that meets the constraints. With the Invisible boundary, a register that violates the constraints is treated as out of bounds.
 
 ### Multi-Objective Optimization
 The no preference method of multi-objective optimization, but a Pareto Front is not calculated. Instead, the best choice (smallest norm of output vectors) is listed as the output.
@@ -451,6 +460,20 @@ When using a THRESHOLD, the `Flist` value corresponding to the target is set to 
 `main_test_graph.py` provides an example using a parent class, and the self.suppress_output flag to control error messages that are passed back to the parent class to be printed with a timestamp. Additionally, a realtime graph shows the measured register locations at every step.
 
 NOTE: if you close the graph as the code is running, the code will continue to run, but the graph will not re-open.
+
+## Testing
+
+The `tests` folder has checks of the optimizer state machine. They do not measure how well the optimizer searches. They check the rules that every run has to follow: the run ends, `iter` counts the objective function calls, the reported best was really evaluated, nothing outside the bounds or the constraints is evaluated, failed evaluations are counted and never scored, and pausing or export/import does not change a run.
+
+To run them from the top folder of the repo:
+
+```python
+pip install numpy pandas pytest pytest-timeout
+pytest
+```
+
+The same checks run on GitHub for every push and pull request to this branch (`.github/workflows/tests.yml`), with the versions in `requirements.txt` and with the newest numpy and pandas.
+
 
 ## References
 
