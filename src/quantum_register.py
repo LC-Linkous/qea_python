@@ -42,7 +42,9 @@
 import numpy as np
 from numpy.random import Generator, MT19937
 import sys
-np.seterr(all='raise')
+# overflow, divide-by-zero and invalid values are raised so that they can be caught.
+# underflow only rounds a tiny number to 0, so it is not treated as an error
+np.seterr(all='raise', under='ignore')
 
 class qea:
     # arguments should take the form:
@@ -115,7 +117,7 @@ class qea:
             if self.parent == None:
                 pass
             else:
-                self.parent.debug_message_printout("Error lbound and ubound must be 1xN-dimensional \
+                self.debug_message_printout("Error lbound and ubound must be 1xN-dimensional \
                                                         arrays  with the same length")
 
         else:
@@ -201,7 +203,12 @@ class qea:
             self.boundary = boundary
             self.Flist = []
             self.Fvals = []
-            self.Mlast = 1*self.ubound
+            # limit for the random search for a feasible location
+            self.max_respawn_tries = 10000
+            # the starting locations have to meet the constraints too
+            for i in range(0, NO_OF_REGISTERS):
+                self.random_bound(i)
+            self.Mlast = 1*self.M[0]
 
             self.debug_message_printout("quantum register successfully initialized")
 
@@ -234,7 +241,7 @@ class qea:
         # the register's own current location) and encode it back into the
         # bitstring it decodes to, so rotations can steer toward it.
         gb_set = np.all(np.isfinite(self.Gb)) and (np.linalg.norm(self.F_Gb) < sys.maxsize)
-        attractor = self.Gb[0] if gb_set else self.Pb[register]
+        attractor = np.hstack(self.Gb) if gb_set else self.Pb[register]
         if not np.all(np.isfinite(attractor)):
             attractor = self.M[register]
         variation = self.ubound - self.lbound
@@ -297,9 +304,29 @@ class qea:
                     self.Flist = self.objective_function_evaluation(self.Fvals, self.targets)
                     self.iter = self.iter + 1
                     self.allow_update = 1
+                    # record the result now, so that the last evaluation is never lost
+                    self.check_global_local(self.Flist, self.current_register)
                 else:
                     self.allow_update = 0
+            else:
+                self.failed_evaluation(allow_update)
             return noError# return is for error reporting purposes only
+
+    def failed_evaluation(self, allow_update):
+        # The objective function (e.g., a simulation) reported an error, so there is no
+        # fitness for this location.
+        # * step() must not run on the values left over from the previous evaluation
+        # * the attempt counts as an iteration, because the simulation was called. This
+        #   also means that a run where everything fails still ends at maxit
+        # * the register is moved to a new location, which the next call evaluates
+        # If allow_update is False nothing changes, so the controller can retry the
+        # same location.
+        self.allow_update = 0
+        if allow_update:
+            self.iter = self.iter + 1
+            point = self.random_feasible_point()
+            if point is not None:
+                self.M[self.current_register] = point
 
     def objective_function_evaluation(self, Fvals, targets):
         #pass in the Fvals & targets so that it's easier to track bugs
@@ -341,7 +368,7 @@ class qea:
                         Flist[ctr] = abs(t - fv)
 
                 else: #o_thres == 0. #TARGET. default
-                    self.parent.debug_message_printout("ERROR: unrecognized threshold value. Evaluating as TARGET")
+                    self.debug_message_printout("ERROR: unrecognized threshold value. Evaluating as TARGET")
                     Flist[ctr] = abs(t - fv)
 
                 ctr = ctr + 1
@@ -363,43 +390,71 @@ class qea:
                 update = i+1
         return update
 
+    def random_feasible_point(self):
+        # Draw a new location that is inside the bounds AND meets the constraints.
+        # Every dimension gets its own random number. (One number shared by all
+        # dimensions only reaches points on the line from lbound to ubound, so a
+        # feasible region away from that line could never be found.)
+        # Returns None if nothing feasible is found in max_respawn_tries draws.
+        variation = self.ubound - self.lbound
+        for i in range(0, self.max_respawn_tries):
+            point = np.round(self.rng.random(len(self.lbound))*variation + self.lbound, self.number_decimals)
+            # rounding can step just outside of a narrow range
+            point = np.clip(point, self.lbound, self.ubound)
+            if self.constr_func(point):
+                return point
+        return None
+
     def random_bound(self, register):
-        # If register is out of bounds, bring the register back in bounds
-        update = self.check_bounds(register) or not self.constr_func(self.M[register])
-        if update > 0:
-            while (self.check_bounds(register) > 0) or (self.constr_func(self.M[register]) == False):
-                variation = self.ubound - self.lbound
-                self.M[register] = np.round(
-                    np.squeeze(
-                        self.rng.random() *
-                        np.multiply(np.ones((1, np.shape(self.M)[1])), variation) +
-                        self.lbound
-                    ), self.number_decimals)
+        # If register is out of bounds, or does not meet the constraints, respawn it
+        # at a random location that does.
+        if (self.check_bounds(register) > 0) or not self.constr_func(self.M[register]):
+            point = self.random_feasible_point()
+            if point is None:
+                # fall back to the best location this register has already evaluated
+                if np.linalg.norm(self.F_Pb[register]) < sys.maxsize:
+                    point = 1*self.Pb[register]
+                else:
+                    msg = "ERROR: no location that meets the constraints was found in " + \
+                        str(self.max_respawn_tries) + " random tries. Check constr_func and the bounds."
+                    self.debug_message_printout(msg)
+                    raise RuntimeError(msg)
+            self.M[register] = point
 
     def reflecting_bound(self, register):
-        # QEA has no velocity to invert; restore the last valid location.
-        update = self.check_bounds(register)
-        constr = self.constr_func(self.M[register])
-        if (update > 0) and constr:
-            self.M[register] = 1*self.Mlast
-        if not constr:
-            self.random_bound(register)
+        # The register bounces off of the bound: the overshoot is folded back into the
+        # search space. There is no velocity in this optimizer to reverse.
+        if self.check_bounds(register) > 0:
+            # fold the overshoot back from the wall it crossed, in every dimension
+            width = self.ubound - self.lbound
+            width = np.where(width == 0, 1.0, width)
+            offset = np.mod(self.M[register] - self.lbound, 2*width)
+            self.M[register] = np.round(self.lbound + np.where(offset > width, 2*width - offset, offset), self.number_decimals)
+            self.M[register] = np.clip(self.M[register], self.lbound, self.ubound)
+        # respawn if the constraints are not met
+        self.random_bound(register)
 
     def absorbing_bound(self, register):
-        # QEA has no velocity to zero; restore the last valid location.
-        update = self.check_bounds(register)
-        constr = self.constr_func(self.M[register])
-        if (update > 0) and constr:
-            self.M[register] = 1*self.Mlast
-        if not constr:
-            self.random_bound(register)
+        # The register stops where its path from the last location (Mlast) meets the
+        # bound. There is no velocity in this optimizer to absorb.
+        if self.check_bounds(register) > 0:
+            move = self.M[register] - self.Mlast
+            fraction = 1.0
+            for i in range(0, len(move)):
+                if self.M[register,i] > self.ubound[i]:
+                    fraction = min(fraction, (self.ubound[i] - self.Mlast[i])/move[i])
+                elif self.M[register,i] < self.lbound[i]:
+                    fraction = min(fraction, (self.lbound[i] - self.Mlast[i])/move[i])
+            self.M[register] = np.round(self.Mlast + fraction*move, self.number_decimals)
+            self.M[register] = np.clip(self.M[register], self.lbound, self.ubound)
+        # respawn if the constraints are not met
+        self.random_bound(register)
 
     def invisible_bound(self, register):
-        update = self.check_bounds(register) or not self.constr_func(self.M[register])
-        if update > 0:
+        if (self.check_bounds(register) > 0) or not self.constr_func(self.M[register]):
             self.Active[register] = 0
-        else:
-            pass
+            if self.all_inactive():
+                self.debug_message_printout("WARNING: every register has left the search space (INVISIBLE boundary). Ending the optimization early.")
 
     def handle_bounds(self, register):
         if self.boundary == 1:
@@ -439,8 +494,13 @@ class qea:
         max_iter = self.iter >= self.maxit
         return max_iter
 
+    def all_inactive(self):
+        # With the INVISIBLE boundary (4), registers that leave are not evaluated again.
+        # Once all of them have left, iter cannot advance, so the run has to end.
+        return not np.any(self.Active)
+
     def complete(self):
-        done = self.converged() or self.maxed()
+        done = self.converged() or self.maxed() or self.all_inactive()
         return done
 
     def step(self, suppress_output):
@@ -459,7 +519,6 @@ class qea:
 
         if self.allow_update:
             if self.Active[self.current_register]:
-                self.check_global_local(self.Flist,self.current_register)
                 self.update_point(self.current_register)
                 self.handle_bounds(self.current_register)
             self.current_register = self.current_register + 1
